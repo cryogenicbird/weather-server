@@ -1,0 +1,58 @@
+package com.example.weather_server.service;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+import java.util.Map;
+
+import org.junit.jupiter.api.Test;
+
+/** agent 执行器纯逻辑测试：不调用 LLM，只验证"动作 → 校验 → 新文本" */
+class TimetableAgentServiceTest {
+
+    private final TimetableAgentService service = new TimetableAgentService(null);
+
+    @Test
+    void moveOneWeekSplitsCourse() {
+        String text = "周五 形势与政策 陈瀚渝 6-7节 D1419 10-13周";
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "move_course", "courseName", "形势与政策", "fromDay", 5,
+            "toDay", 1, "toStartSection", 1, "toEndSection", 2, "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(text, 12, List.of(action));
+
+        assertTrue(r.changed());
+        assertTrue(r.text().contains("周一 形势与政策 陈瀚渝 1-2节 D1419 12周"));
+        assertTrue(r.text().contains("周五 形势与政策 陈瀚渝 6-7节 D1419 10-11周"));
+        assertTrue(r.text().contains("周五 形势与政策 陈瀚渝 6-7节 D1419 13周"));
+    }
+
+    @Test
+    void moveBlocksOnConflict() {
+        String text = "周五 形势与政策 陈瀚渝 6-7节 D1419 10-13周\n"
+            + "周一 编译原理 何冬杰 1-2节 DZ216 1-14周";
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "move_course", "courseName", "形势与政策", "fromDay", 5,
+            "toDay", 1, "toStartSection", 1, "toEndSection", 2, "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(text, 12, List.of(action));
+
+        assertFalse(r.changed());
+        assertFalse(r.warnings().isEmpty());
+    }
+
+    @Test
+    void deleteOneWeekKeepsOtherWeeks() {
+        String text = "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周";
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "delete_course", "courseName", "形势与政策5", "day", 3, "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(text, 12, List.of(action));
+
+        assertTrue(r.changed());
+        assertFalse(r.text().contains("12周"));
+        assertTrue(r.text().contains("10-11周"));
+        assertTrue(r.text().contains("13周"));
+    }
+}
