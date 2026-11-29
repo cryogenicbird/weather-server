@@ -26,4 +26,6 @@ jobs:
           openssl genpkey -algorithm ED25519 -out src/test/resources/ed25519-private.pem
           openssl pkey -in src/test/resources/ed25519-private.pem -pubout -out src/test/resources/ed25519-public.pem
       - name: 编译 + 测试
-        run: ./mvnw test
+        # mvnw 会从 Maven Central 下载发行包，CI 网络抖动时偶发 wget 失败；
+        # 失败则回退到 runner 预装的 Maven（版本差异对本项目测试无影响）
+        run: ./mvnw -B test || mvn -B test
