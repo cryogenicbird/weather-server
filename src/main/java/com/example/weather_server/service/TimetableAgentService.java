@@ -49,7 +49,8 @@ public class TimetableAgentService {
         }
     }
 
-    record ApplyResult(boolean changed, String text, List<String> warnings) {}
+    record ApplyResult(boolean changed, String text, List<String> warnings,
+                       List<Map<String, Object>> conflicts) {}
 
     public Map<String, Object> chat(String timetableText, Integer currentWeek,
                                     List<Map<String, String>> messages) {
@@ -65,7 +66,7 @@ public class TimetableAgentService {
             result = applyActions(timetableText == null ? "" : timetableText, week, actions);
         } catch (IllegalArgumentException e) {
             result = new ApplyResult(false, timetableText == null ? "" : timetableText,
-                List.of(e.getMessage()));
+                List.of(e.getMessage()), List.of());
         }
 
         Map<String, Object> resp = new LinkedHashMap<>();
@@ -74,6 +75,7 @@ public class TimetableAgentService {
         resp.put("actions", actions);
         resp.put("changed", result.changed());
         resp.put("warnings", result.warnings());
+        resp.put("conflicts", result.conflicts());
         if (result.changed()) {
             resp.put("newTimetableText", result.text());
         }
@@ -85,20 +87,22 @@ public class TimetableAgentService {
     ApplyResult applyActions(String text, int currentWeek, List<Map<String, Object>> actions) {
         List<Course> courses = parse(text);
         List<String> warnings = new ArrayList<>();
+        List<Map<String, Object>> conflicts = new ArrayList<>();
         boolean changed = false;
         for (Map<String, Object> a : actions) {
             switch (String.valueOf(a.get("type"))) {
-                case "move_course" -> changed |= moveCourse(courses, a, warnings);
+                case "move_course" -> changed |= moveCourse(courses, a, warnings, conflicts);
                 case "delete_course" -> changed |= deleteCourse(courses, a, currentWeek, warnings);
-                case "add_course" -> changed |= addCourse(courses, a, currentWeek, warnings);
+                case "add_course" -> changed |= addCourse(courses, a, currentWeek, warnings, conflicts);
                 default -> { }
             }
         }
         if (changed) {
             warnDuplicates(courses, warnings);
+            warnOverlaps(courses, warnings);
         }
         String out = changed ? serialize(courses) : text;
-        return new ApplyResult(changed, out, warnings);
+        return new ApplyResult(changed, out, warnings, conflicts);
     }
 
     /** 同一周内同一门课出现多次时给出提醒（跨周移动 = 删除+新增，可能造成重复） */
@@ -116,13 +120,15 @@ public class TimetableAgentService {
         }
     }
 
-    private boolean moveCourse(List<Course> courses, Map<String, Object> a, List<String> warnings) {
+    private boolean moveCourse(List<Course> courses, Map<String, Object> a,
+                               List<String> warnings, List<Map<String, Object>> conflictsOut) {
         String name = str(a.get("courseName"));
         Integer fromDay = intOrNull(a.get("fromDay"));
         Integer toDay = intOrNull(a.get("toDay"));
         Integer toStart = intOrNull(a.get("toStartSection"));
         Integer toEnd = intOrNull(a.get("toEndSection"));
         List<Integer> weeks = intList(a.get("weeks"));
+        String onConflict = str(a.getOrDefault("onConflict", "block"));
 
         if (name == null || toDay == null || toStart == null) {
             warnings.add("移动动作缺少课程名或目标位置，已跳过");
@@ -147,13 +153,15 @@ public class TimetableAgentService {
 
         if (weeks == null || weeks.isEmpty()) {
             // 整门课移动：检查它所占的每一周的目标时段
+            TreeSet<Integer> allWeeks = new TreeSet<>();
             for (Course c : sources) {
                 for (int w = c.startWeek(); w <= c.endWeek(); w++) {
-                    if (conflicts(courses, name, fromDay, toDay, toStart, end, w)) {
-                        warnings.add("目标时段与已有课程冲突：第" + w + "周");
-                        return false;
-                    }
+                    allWeeks.add(w);
                 }
+            }
+            if (!resolveConflicts(courses, name, fromDay, toDay, toStart, end, allWeeks,
+                    onConflict, warnings, conflictsOut)) {
+                return false;
             }
             for (int i = 0; i < courses.size(); i++) {
                 Course c = courses.get(i);
@@ -165,7 +173,7 @@ public class TimetableAgentService {
             return true;
         }
 
-        // 指定周次移動：逐周冲突检查
+        // 指定周次移動：逐周冲突处理
         TreeSet<Integer> moveWeeks = new TreeSet<>();
         for (int w : weeks) {
             if (w >= 1 && w <= 30) {
@@ -176,11 +184,9 @@ public class TimetableAgentService {
             warnings.add("周次列表不合法");
             return false;
         }
-        for (int w : moveWeeks) {
-            if (conflicts(courses, name, fromDay, toDay, toStart, end, w)) {
-                warnings.add("第" + w + "周目标时段已被占用");
-                return false;
-            }
+        if (!resolveConflicts(courses, name, fromDay, toDay, toStart, end, moveWeeks,
+                onConflict, warnings, conflictsOut)) {
+            return false;
         }
 
         List<Course> result = new ArrayList<>();
@@ -265,7 +271,8 @@ public class TimetableAgentService {
     }
 
     private boolean addCourse(List<Course> courses, Map<String, Object> a,
-                              int currentWeek, List<String> warnings) {
+                              int currentWeek, List<String> warnings,
+                              List<Map<String, Object>> conflictsOut) {
         String name = str(a.get("courseName"));
         String teacher = str(a.get("teacher"));
         String location = str(a.get("location"));
@@ -273,6 +280,7 @@ public class TimetableAgentService {
         Integer start = intOrNull(a.get("startSection"));
         Integer end = intOrNull(a.get("endSection"));
         List<Integer> weeks = intList(a.get("weeks"));
+        String onConflict = str(a.getOrDefault("onConflict", "block"));
         if (name == null || day == null || start == null) {
             warnings.add("新增动作缺少课程名/星期/节次");
             return false;
@@ -298,17 +306,135 @@ public class TimetableAgentService {
             warnings.add("新增课程的周次不合法");
             return false;
         }
-        for (int w : weekSet) {
-            if (conflicts(courses, null, null, day, start, end, w)) {
-                warnings.add("第" + w + "周目标时段已被占用，未新增");
-                return false;
-            }
+        if (!resolveConflicts(courses, null, null, day, start, end, weekSet,
+                onConflict, warnings, conflictsOut)) {
+            return false;
         }
         for (int[] r : ranges(weekSet)) {
             courses.add(new Course(day, name, teacher == null || teacher.isBlank() ? "-" : teacher,
                 start, end, location == null || location.isBlank() ? "-" : location, r[0], r[1]));
         }
         return true;
+    }
+
+    /**
+     * 目标时段冲突处理：
+     * block（默认）→ 收集冲突并中止；replace → 删除冲突课程对应周次后继续；
+     * coexist → 允许重叠继续（前端并排显示）。返回 false 表示中止本次动作。
+     */
+    private boolean resolveConflicts(List<Course> courses, String skipName, Integer skipDay,
+                                     int day, int startSec, int endSec, Set<Integer> weeks,
+                                     String onConflict, List<String> warnings,
+                                     List<Map<String, Object>> conflictsOut) {
+        List<Map<String, Object>> found = new ArrayList<>();
+        for (int w : weeks) {
+            found.addAll(conflictsFor(courses, skipName, skipDay, day, startSec, endSec, w));
+        }
+        if (found.isEmpty()) {
+            return true;
+        }
+        conflictsOut.addAll(found);
+
+        if ("replace".equals(onConflict)) {
+            for (Map<String, Object> c : found) {
+                removeWeekAt(courses, day, startSec, endSec, ((Number) c.get("week")).intValue());
+            }
+            warnings.add("已删除目标时段上冲突的课程（按周拆分，其余周保留）");
+            return true;
+        }
+        if ("coexist".equals(onConflict)) {
+            warnings.add("目标时段与已有课程重叠，按并存处理（前端需并排显示）");
+            return true;
+        }
+        for (Map<String, Object> c : found) {
+            warnings.add("第" + c.get("week") + "周 周" + DAY_NAMES[day] + " 第"
+                + c.get("startSection") + "-" + c.get("endSection")
+                + "节 已被《" + c.get("occupiedBy")
+                + "》占用，未执行；可选 replace（删除原课）或 coexist（并存显示）");
+        }
+        return false;
+    }
+
+    private List<Map<String, Object>> conflictsFor(List<Course> courses, String skipName,
+                                                   Integer skipDay, int day,
+                                                   int startSec, int endSec, int week) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Course c : courses) {
+            if (skipName != null && c.name().equals(skipName)
+                && (skipDay == null || c.day() == skipDay)) {
+                continue;
+            }
+            if (c.day() != day || week < c.startWeek() || week > c.endWeek()) {
+                continue;
+            }
+            if (endSec < c.startSection() || startSec > c.endSection()) {
+                continue;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("week", week);
+            m.put("day", day);
+            m.put("startSection", c.startSection());
+            m.put("endSection", c.endSection());
+            m.put("occupiedBy", c.name());
+            out.add(m);
+        }
+        return out;
+    }
+
+    /** 删除"某天/某节次/某一周"上的课程（按周拆分，保留其他周） */
+    private void removeWeekAt(List<Course> courses, int day, int startSec, int endSec, int week) {
+        List<Course> rebuilt = new ArrayList<>();
+        for (Course c : courses) {
+            boolean hit = c.day() == day
+                && !(endSec < c.startSection() || startSec > c.endSection())
+                && week >= c.startWeek() && week <= c.endWeek();
+            if (!hit) {
+                rebuilt.add(c);
+                continue;
+            }
+            TreeSet<Integer> keep = new TreeSet<>();
+            for (int w = c.startWeek(); w <= c.endWeek(); w++) {
+                if (w != week) {
+                    keep.add(w);
+                }
+            }
+            for (int[] r : ranges(keep)) {
+                rebuilt.add(new Course(c.day(), c.name(), c.teacher(), c.startSection(),
+                    c.endSection(), c.location(), r[0], r[1]));
+            }
+        }
+        courses.clear();
+        courses.addAll(rebuilt);
+    }
+
+    /** 同一周内不同课程时间重叠时提醒（前端并排显示） */
+    private void warnOverlaps(List<Course> courses, List<String> warnings) {
+        Set<String> reported = new TreeSet<>();
+        for (int i = 0; i < courses.size(); i++) {
+            Course a = courses.get(i);
+            for (int j = i + 1; j < courses.size(); j++) {
+                Course b = courses.get(j);
+                if (a.day() != b.day()) {
+                    continue;
+                }
+                if (a.endSection() < b.startSection() || a.startSection() > b.endSection()) {
+                    continue;
+                }
+                int from = Math.max(a.startWeek(), b.startWeek());
+                int to = Math.min(a.endWeek(), b.endWeek());
+                if (from > to) {
+                    continue;
+                }
+                String key = from + "-" + to + "|" + a.day() + "|" + a.name() + "|" + b.name();
+                if (reported.add(key)) {
+                    warnings.add("第" + from + (to > from ? "-" + to : "") + "周 周"
+                        + DAY_NAMES[a.day()] + " 第"
+                        + Math.min(a.startSection(), b.startSection())
+                        + "节起 有课程重叠：《" + a.name() + "》《" + b.name()
+                        + "》（前端将并排显示）");
+                }
+            }
+        }
     }
 
     // ---------- 解析 / 序列化 / 工具 ----------
@@ -343,26 +469,6 @@ public class TimetableAgentService {
             lines.add(c.toLine());
         }
         return String.join("\n", lines);
-    }
-
-    private boolean conflicts(List<Course> courses, String skipName, Integer skipDay,
-                              int day, int startSec, int endSec, int week) {
-        for (Course c : courses) {
-            if (skipName != null && c.name().equals(skipName)
-                && (skipDay == null || c.day() == skipDay)) {
-                continue;
-            }
-            if (c.day() != day) {
-                continue;
-            }
-            if (week < c.startWeek() || week > c.endWeek()) {
-                continue;
-            }
-            if (!(endSec < c.startSection() || startSec > c.endSection())) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private List<int[]> ranges(TreeSet<Integer> weeks) {
@@ -489,7 +595,7 @@ public class TimetableAgentService {
 
         允许的动作：
         1. move_course：
-        {"type":"move_course","courseName":"课程名","fromDay":5,"toDay":1,"toStartSection":1,"toEndSection":2,"weeks":[12]}
+        {"type":"move_course","courseName":"课程名","fromDay":5,"toDay":1,"toStartSection":1,"toEndSection":2,"weeks":[12],"onConflict":"block"}
         - 只用于【同一周内】调整星期/节次；跨周（如"这周→下周"）请改用 delete_course + add_course
         - fromDay 可选（1-7，1=周一）；weeks 省略=整门课移动；weeks=[12] 表示只调整第 12 周
         - "这周"用输入中的当前周数字；"下周"=当前周+1
@@ -497,8 +603,15 @@ public class TimetableAgentService {
         {"type":"delete_course","courseName":"课程名","day":5,"weeks":[12]}
         - day/weeks 省略 = 整门课删除
         3. add_course：
-        {"type":"add_course","courseName":"课程名","teacher":"-","location":"教室","day":1,"startSection":1,"endSection":2,"weeks":[12]}
+        {"type":"add_course","courseName":"课程名","teacher":"-","location":"教室","day":1,"startSection":1,"endSection":2,"weeks":[12],"onConflict":"block"}
         4. query：actions 输出空数组，回答写在 reply。
+
+        冲突处理（onConflict）：
+        - "block"（默认）：目标时段已被占用时不执行，服务端会返回 conflicts；
+          此时 reply 要明确告诉用户被哪门课占用，并询问：删除原课、并存显示、还是取消
+        - "replace"：先删除目标时段冲突的课程（按周拆分），再执行本次动作
+        - "coexist"：允许两门课重叠（前端并排显示）
+        - 如果对话历史显示用户已选择"删掉/并存"，请设置对应的 onConflict 后重试动作
 
         规则：
         - 只能使用上述四类动作；

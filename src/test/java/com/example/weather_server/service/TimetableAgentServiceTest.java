@@ -1,5 +1,6 @@
 package com.example.weather_server.service;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -54,5 +55,52 @@ class TimetableAgentServiceTest {
         assertFalse(r.text().contains("12周"));
         assertTrue(r.text().contains("10-11周"));
         assertTrue(r.text().contains("13周"));
+    }
+
+    @Test
+    void addWithBlockReturnsConflicts() {
+        String text = "周一 编译原理 何冬杰 1-2节 DZ216 1-14周";
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "add_course", "courseName", "形势与政策5", "teacher", "-",
+            "location", "DZ419", "day", 1, "startSection", 1, "endSection", 2,
+            "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(text, 12, List.of(action));
+
+        assertFalse(r.changed());
+        assertFalse(r.conflicts().isEmpty());
+        assertEquals("编译原理", r.conflicts().get(0).get("occupiedBy"));
+    }
+
+    @Test
+    void addWithReplaceDeletesConflictWeek() {
+        String text = "周一 编译原理 何冬杰 1-2节 DZ216 1-14周";
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "add_course", "courseName", "形势与政策5", "teacher", "-",
+            "location", "DZ419", "day", 1, "startSection", 1, "endSection", 2,
+            "weeks", List.of(12), "onConflict", "replace");
+
+        TimetableAgentService.ApplyResult r = service.applyActions(text, 12, List.of(action));
+
+        assertTrue(r.changed());
+        assertTrue(r.text().contains("周一 形势与政策5 - 1-2节 DZ419 12周"));
+        // 编译原理被按周拆开：1-11 + 13-14
+        assertTrue(r.text().contains("周一 编译原理 何冬杰 1-2节 DZ216 1-11周"));
+        assertTrue(r.text().contains("周一 编译原理 何冬杰 1-2节 DZ216 13-14周"));
+    }
+
+    @Test
+    void addWithCoexistKeepsBothCourses() {
+        String text = "周一 编译原理 何冬杰 1-2节 DZ216 1-14周";
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "add_course", "courseName", "形势与政策5", "teacher", "-",
+            "location", "DZ419", "day", 1, "startSection", 1, "endSection", 2,
+            "weeks", List.of(12), "onConflict", "coexist");
+
+        TimetableAgentService.ApplyResult r = service.applyActions(text, 12, List.of(action));
+
+        assertTrue(r.changed());
+        assertTrue(r.text().contains("周一 编译原理 何冬杰 1-2节 DZ216 1-14周"));
+        assertTrue(r.text().contains("周一 形势与政策5 - 1-2节 DZ419 12周"));
     }
 }
