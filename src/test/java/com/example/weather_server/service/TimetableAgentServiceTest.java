@@ -103,4 +103,54 @@ class TimetableAgentServiceTest {
         assertTrue(r.text().contains("周一 编译原理 何冬杰 1-2节 DZ216 1-14周"));
         assertTrue(r.text().contains("周一 形势与政策5 - 1-2节 DZ419 12周"));
     }
+
+    private static final String TWO_SAME_DAY = "周三 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周\n"
+        + "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周";
+
+    @Test
+    void moveOnlyOneOfTwoSameDaySessions() {
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "move_course", "courseName", "形势与政策5", "fromDay", 3,
+            "fromStartSection", 6, "fromEndSection", 7,
+            "toDay", 4, "toStartSection", 1, "toEndSection", 2, "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(TWO_SAME_DAY, 12, List.of(action));
+
+        assertTrue(r.changed());
+        // 1-2 节那节原样保留
+        assertTrue(r.text().contains("周三 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周"));
+        // 6-7 节只搬走第 12 周
+        assertTrue(r.text().contains("周四 形势与政策5 陈瀚渝 1-2节 DZ419 12周"));
+        assertTrue(r.text().contains("周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-11周"));
+        assertTrue(r.text().contains("周三 形势与政策5 陈瀚渝 6-7节 DZ419 13周"));
+    }
+
+    @Test
+    void ambiguousMoveWithoutSectionsIsRejected() {
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "move_course", "courseName", "形势与政策5", "fromDay", 3,
+            "toDay", 4, "toStartSection", 1, "toEndSection", 2, "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(TWO_SAME_DAY, 12, List.of(action));
+
+        assertFalse(r.changed());
+        assertFalse(r.warnings().isEmpty());
+    }
+
+    @Test
+    void deleteOnlyOneOfTwoSameDaySessions() {
+        Map<String, Object> action = Map.<String, Object>of(
+            "type", "delete_course", "courseName", "形势与政策5", "day", 3,
+            "startSection", 6, "endSection", 7, "weeks", List.of(12));
+
+        TimetableAgentService.ApplyResult r = service.applyActions(TWO_SAME_DAY, 12, List.of(action));
+
+        assertTrue(r.changed());
+        // 1-2 节那节不受影响
+        assertTrue(r.text().contains("周三 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周"));
+        // 6-7 节删掉第 12 周，前后保留
+        assertFalse(r.text().contains("周三 形势与政策5 陈瀚渝 6-7节 DZ419 12周"));
+        assertTrue(r.text().contains("周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-11周"));
+        assertTrue(r.text().contains("周三 形势与政策5 陈瀚渝 6-7节 DZ419 13周"));
+    }
 }

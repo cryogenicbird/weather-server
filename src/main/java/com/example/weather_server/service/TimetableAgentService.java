@@ -98,32 +98,20 @@ public class TimetableAgentService {
             }
         }
         if (changed) {
-            warnDuplicates(courses, warnings);
             warnOverlaps(courses, warnings);
         }
         String out = changed ? serialize(courses) : text;
         return new ApplyResult(changed, out, warnings, conflicts);
     }
 
-    /** 同一周内同一门课出现多次时给出提醒（跨周移动 = 删除+新增，可能造成重复） */
-    private void warnDuplicates(List<Course> courses, List<String> warnings) {
-        Map<String, Integer> seen = new LinkedHashMap<>();
-        Set<String> reported = new TreeSet<>();
-        for (Course c : courses) {
-            for (int w = c.startWeek(); w <= c.endWeek(); w++) {
-                String key = c.name() + "|" + w;
-                int n = seen.merge(key, 1, Integer::sum);
-                if (n == 2 && reported.add(key)) {
-                    warnings.add("注意：第" + w + "周内《" + c.name() + "》出现了两次，请确认是否符合预期");
-                }
-            }
-        }
-    }
 
     private boolean moveCourse(List<Course> courses, Map<String, Object> a,
                                List<String> warnings, List<Map<String, Object>> conflictsOut) {
         String name = str(a.get("courseName"));
         Integer fromDay = intOrNull(a.get("fromDay"));
+        // 同一门课同一天可能有多次：用源节次精确定位要移动的那一节
+        Integer fromStart = intOrNull(a.get("fromStartSection"));
+        Integer fromEnd = intOrNull(a.get("fromEndSection"));
         Integer toDay = intOrNull(a.get("toDay"));
         Integer toStart = intOrNull(a.get("toStartSection"));
         Integer toEnd = intOrNull(a.get("toEndSection"));
@@ -136,12 +124,17 @@ public class TimetableAgentService {
         }
         List<Course> sources = new ArrayList<>();
         for (Course c : courses) {
-            if (c.name().equals(name) && (fromDay == null || c.day() == fromDay)) {
+            if (isSameSource(c, name, fromDay, fromStart, fromEnd)) {
                 sources.add(c);
             }
         }
         if (sources.isEmpty()) {
-            warnings.add("课表中找不到课程：" + name);
+            warnings.add("课表中找不到指定节次的课程：" + name
+                + "（若同一天有多次，请给出 fromStartSection/fromEndSection）");
+            return false;
+        }
+        if (sources.size() > 1) {
+            warnings.add("同名课程匹配到多节，未执行；请指定 fromStartSection/fromEndSection");
             return false;
         }
         Course first = sources.get(0);
@@ -165,7 +158,7 @@ public class TimetableAgentService {
             }
             for (int i = 0; i < courses.size(); i++) {
                 Course c = courses.get(i);
-                if (c.name().equals(name) && (fromDay == null || c.day() == fromDay)) {
+                if (isSameSource(c, name, fromDay, fromStart, fromEnd)) {
                     courses.set(i, new Course(toDay, c.name(), c.teacher(), toStart, end,
                         c.location(), c.startWeek(), c.endWeek()));
                 }
@@ -192,7 +185,7 @@ public class TimetableAgentService {
         List<Course> result = new ArrayList<>();
         boolean moved = false;
         for (Course c : courses) {
-            boolean isSource = c.name().equals(name) && (fromDay == null || c.day() == fromDay);
+            boolean isSource = isSameSource(c, name, fromDay, fromStart, fromEnd);
             if (!isSource) {
                 result.add(c);
                 continue;
@@ -229,6 +222,8 @@ public class TimetableAgentService {
                                  int currentWeek, List<String> warnings) {
         String name = str(a.get("courseName"));
         Integer day = intOrNull(a.get("day"));
+        Integer startSec = intOrNull(a.get("startSection"));
+        Integer endSec = intOrNull(a.get("endSection"));
         List<Integer> weeks = intList(a.get("weeks"));
         if (name == null) {
             warnings.add("删除动作缺少课程名");
@@ -237,7 +232,10 @@ public class TimetableAgentService {
         List<Course> result = new ArrayList<>();
         boolean changed = false;
         for (Course c : courses) {
-            boolean isTarget = c.name().equals(name) && (day == null || c.day() == day);
+            boolean isTarget = c.name().equals(name)
+                && (day == null || c.day() == day)
+                && (startSec == null || c.startSection() == startSec)
+                && (endSec == null || c.endSection() == endSec);
             if (!isTarget) {
                 result.add(c);
                 continue;
@@ -498,6 +496,15 @@ public class TimetableAgentService {
         return s >= 1 && s <= 13;
     }
 
+    /** 是否是本次动作的“源课程”：课程名 + 星期 +（可选）节次精确匹配 */
+    private boolean isSameSource(Course c, String name, Integer fromDay,
+                                 Integer fromStart, Integer fromEnd) {
+        return c.name().equals(name)
+            && (fromDay == null || c.day() == fromDay)
+            && (fromStart == null || c.startSection() == fromStart)
+            && (fromEnd == null || c.endSection() == fromEnd);
+    }
+
     private String str(Object o) {
         return o == null ? null : String.valueOf(o);
     }
@@ -595,13 +602,13 @@ public class TimetableAgentService {
 
         允许的动作：
         1. move_course：
-        {"type":"move_course","courseName":"课程名","fromDay":5,"toDay":1,"toStartSection":1,"toEndSection":2,"weeks":[12],"onConflict":"block"}
+        {"type":"move_course","courseName":"课程名","fromDay":5,"toDay":1,"fromStartSection":3,"fromEndSection":4,"toStartSection":1,"toEndSection":2,"weeks":[12],"onConflict":"block"}
         - 只用于【同一周内】调整星期/节次；跨周（如"这周→下周"）请改用 delete_course + add_course
         - fromDay 可选（1-7，1=周一）；weeks 省略=整门课移动；weeks=[12] 表示只调整第 12 周
         - "这周"用输入中的当前周数字；"下周"=当前周+1
         2. delete_course：
-        {"type":"delete_course","courseName":"课程名","day":5,"weeks":[12]}
-        - day/weeks 省略 = 整门课删除
+        {"type":"delete_course","courseName":"课程名","day":5,"startSection":6,"endSection":7,"weeks":[12]}
+        - day/weeks 省略 = 整门课删除；同一天同一门课有多次时，用 startSection/endSection 指明删哪一节
         3. add_course：
         {"type":"add_course","courseName":"课程名","teacher":"-","location":"教室","day":1,"startSection":1,"endSection":2,"weeks":[12],"onConflict":"block"}
         4. query：actions 输出空数组，回答写在 reply。
@@ -616,6 +623,10 @@ public class TimetableAgentService {
         规则：
         - 只能使用上述四类动作；
         - 星期 1-7、节次 1-13、周次为数字数组；
+        - 【同一门课同一天出现多次】时：move_course 必须带 fromStartSection/fromEndSection
+          指明要移动的是哪一节；delete_course 用 startSection/endSection 指明。
+          如果用户没说清是哪一节（例如只说"把周三的形势与政策挪走"），
+          不要默认全选，actions 留空并在 reply 中追问具体节次；
         - 不确定时 actions 为空并在 reply 中说明缺少什么信息；
         - reply 用简洁中文。
         """;
