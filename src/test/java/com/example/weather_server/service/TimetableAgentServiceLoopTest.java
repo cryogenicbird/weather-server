@@ -1,0 +1,94 @@
+package com.example.weather_server.service;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.util.List;
+import java.util.Map;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+/** 工具循环测试：写入挂起为提案、冲突观察后追问、异常回退单轮 */
+class TimetableAgentServiceLoopTest {
+
+    private final LlmClient llm = mock(LlmClient.class);
+    private final TimetableAgentService service = new TimetableAgentService(llm);
+
+    private static List<Map<String, String>> msg(String text) {
+        return List.of(Map.of("role", "user", "content", text));
+    }
+
+    @Test
+    void writeToolSuspendsAsProposal() {
+        when(llm.chat(anyString(), anyString())).thenReturn(
+            "{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","
+                + "\"fromDay\":3,\"fromStartSection\":6,\"fromEndSection\":7,"
+                + "\"toDay\":4,\"toStartSection\":1,\"toEndSection\":2,\"weeks\":[12]}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周三 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周\n"
+                + "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周",
+            12, msg("把周三6-7节的形势与政策5挪到周四早八"));
+
+        assertEquals("loop", r.get("mode"));
+        assertTrue((Boolean) r.get("changed"));
+        assertTrue(((String) r.get("newTimetableText"))
+            .contains("周四 形势与政策5 陈瀚渝 1-2节 DZ419 12周"));
+        assertEquals(1, ((List<?>) r.get("actions")).size());
+    }
+
+    @Test
+    void conflictObservationThenFinish() {
+        when(llm.chat(anyString(), anyString()))
+            .thenReturn("{\"tool\":\"add_course\",\"args\":{\"courseName\":\"形势与政策5\","
+                + "\"teacher\":\"-\",\"location\":\"DZ419\",\"day\":1,"
+                + "\"startSection\":1,\"endSection\":2,\"weeks\":[12]}}")
+            .thenReturn("{\"finish\":{\"reply\":\"周一1-2节已被编译原理占用，请选择删除原课或并存\"}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周一 编译原理 何冬杰 1-2节 DZ216 1-14周",
+            12, msg("周一1-2节加一节形势与政策5"));
+
+        assertFalse((Boolean) r.get("changed"));
+        assertTrue(((String) r.get("reply")).contains("占用"));
+        assertFalse(((List<?>) r.get("steps")).isEmpty());
+    }
+
+    @Test
+    void tolerantToChineseDayAndStringWeeks() {
+        when(llm.chat(anyString(), anyString())).thenReturn(
+            "{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","
+                + "\"fromDay\":\"周三\",\"fromStartSection\":6,\"fromEndSection\":7,"
+                + "\"toDay\":\"周四\",\"toStartSection\":1,\"toEndSection\":2,"
+                + "\"weeks\":\"10-13周\"}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周三 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周\n"
+                + "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周",
+            12, msg("把周三6-7节的形势与政策5挪到周四早八"));
+
+        assertEquals("loop", r.get("mode"));
+        assertTrue((Boolean) r.get("changed"));
+        String newText = (String) r.get("newTimetableText");
+        assertTrue(newText.contains("周四 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周"));
+        assertFalse(newText.contains("周三 形势与政策5 陈瀚渝 6-7节"));
+    }
+
+    @Test
+    void invalidLoopOutputFallsBackToSingleShot() {
+        ReflectionTestUtils.setField(service, "loopEnabled", true);
+        when(llm.chat(anyString(), anyString()))
+            .thenReturn("not json")
+            .thenReturn("{\"reply\":\"好的\",\"actions\":[]}");
+
+        Map<String, Object> r = service.chat(
+            "周一 编译原理 何冬杰 1-2节 DZ216 1-14周", 12, msg("你好"));
+
+        assertEquals("好的", r.get("reply"));
+    }
+}

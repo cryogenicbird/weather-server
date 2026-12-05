@@ -9,6 +9,9 @@ import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import tools.jackson.databind.ObjectMapper;
@@ -31,7 +34,14 @@ public class TimetableAgentService {
     private static final Set<String> ALLOWED_ACTIONS =
         Set.of("move_course", "delete_course", "add_course", "query");
 
+    private static final Logger log = LoggerFactory.getLogger(TimetableAgentService.class);
+    private static final int MAX_LOOP_STEPS = 5;
+
     private final LlmClient llmClient;
+
+    /** 实验开关：开工具循环；异常自动回退单轮 workflow */
+    @Value("${agent.loop.enabled:false}")
+    private boolean loopEnabled;
 
     public TimetableAgentService(LlmClient llmClient) {
         this.llmClient = llmClient;
@@ -54,6 +64,18 @@ public class TimetableAgentService {
 
     public Map<String, Object> chat(String timetableText, Integer currentWeek,
                                     List<Map<String, String>> messages) {
+        if (loopEnabled) {
+            try {
+                return chatWithLoop(timetableText, currentWeek, messages);
+            } catch (Exception e) {
+                log.warn("agent 工具循环失败，回退单轮 workflow", e);
+            }
+        }
+        return chatSingle(timetableText, currentWeek, messages);
+    }
+
+    private Map<String, Object> chatSingle(String timetableText, Integer currentWeek,
+                                           List<Map<String, String>> messages) {
         int week = (currentWeek == null || currentWeek < 1) ? 1 : currentWeek;
         String raw = llmClient.chat(SYSTEM_PROMPT, buildUserContent(timetableText, week, messages));
         Map<String, Object> parsed = parseModelJson(raw);
@@ -80,6 +102,121 @@ public class TimetableAgentService {
             resp.put("newTimetableText", result.text());
         }
         return resp;
+    }
+
+    // ---------- 工具循环（实验：agent.loop.enabled=true 时启用） ----------
+
+    Map<String, Object> chatWithLoop(String timetableText, Integer currentWeek,
+                                     List<Map<String, String>> messages) {
+        int week = (currentWeek == null || currentWeek < 1) ? 1 : currentWeek;
+        String draft = timetableText == null ? "" : timetableText;
+        List<String> steps = new ArrayList<>();
+
+        for (int step = 1; step <= MAX_LOOP_STEPS; step++) {
+            String raw = llmClient.chat(SYSTEM_PROMPT_LOOP,
+                buildLoopUserContent(draft, week, messages, steps));
+            log.debug("agent loop step {} 输出: {}", step, raw);
+            Map<String, Object> parsed = parseModelJson(raw);
+
+            Object finish = parsed.get("finish");
+            if (finish instanceof Map<?, ?> f) {
+                Object replyObj = f.get("reply");
+                String reply = replyObj == null ? "" : String.valueOf(replyObj);
+                return loopResult(reply, false, null, List.of(), List.of(), List.of(), steps);
+            }
+
+            String tool = str(parsed.get("tool"));
+            Map<String, Object> args = asMap(parsed.get("args"));
+            if (tool == null || args == null) {
+                throw new IllegalArgumentException("循环输出缺少 tool/args");
+            }
+            switch (tool) {
+                case "query" -> steps.add("query → " + queryObservation(draft));
+                case "move_course", "delete_course", "add_course" -> {
+                    Map<String, Object> action = new LinkedHashMap<>(args);
+                    action.put("type", tool);
+                    ApplyResult result = applyActions(draft, week, List.of(action));
+                    if (result.changed()) {
+                        // 首个写变更即挂起为提案，等待用户确认
+                        return loopResult("已生成课表调整方案，请确认",
+                            true, result.text(), List.of(action),
+                            result.warnings(), result.conflicts(), steps);
+                    }
+                    String obs = "未执行";
+                    if (!result.warnings().isEmpty()) {
+                        obs += "：" + String.join("；", result.warnings());
+                    }
+                    steps.add(tool + " → " + obs);
+                }
+                default -> throw new IllegalArgumentException("未知工具：" + tool);
+            }
+        }
+        throw new IllegalStateException("工具循环达到最大步数 " + MAX_LOOP_STEPS);
+    }
+
+    private Map<String, Object> loopResult(String reply, boolean changed, String newText,
+                                           List<Map<String, Object>> actions,
+                                           List<String> warnings,
+                                           List<Map<String, Object>> conflicts,
+                                           List<String> steps) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("code", 0);
+        resp.put("reply", reply);
+        resp.put("actions", actions);
+        resp.put("changed", changed);
+        resp.put("warnings", warnings);
+        resp.put("conflicts", conflicts);
+        resp.put("mode", "loop");
+        resp.put("steps", steps);
+        if (changed) {
+            resp.put("newTimetableText", newText);
+        }
+        return resp;
+    }
+
+    private String buildLoopUserContent(String text, int week,
+                                        List<Map<String, String>> messages,
+                                        List<String> steps) {
+        StringBuilder sb = new StringBuilder(buildUserContent(text, week, messages));
+        sb.append("\n\n【工具循环】\n");
+        if (steps.isEmpty()) {
+            sb.append("尚未执行任何步骤。请输出下一步："
+                + "{\"tool\":\"...\",\"args\":{...}} 或 {\"finish\":{\"reply\":\"...\"}}");
+        } else {
+            sb.append("已执行步骤与 observation：\n");
+            for (String s : steps) {
+                sb.append("- ").append(s).append("\n");
+            }
+            sb.append("请决定下一步：继续调用工具，或用 finish 回复用户。");
+        }
+        return sb.toString();
+    }
+
+    private String queryObservation(String text) {
+        List<Course> courses = parse(text);
+        if (courses.isEmpty()) {
+            return "课表为空";
+        }
+        List<String> lines = new ArrayList<>();
+        for (Course c : courses) {
+            if (lines.size() >= 20) {
+                lines.add("……（仅展示前 20 条）");
+                break;
+            }
+            lines.add(c.toLine());
+        }
+        return "共" + courses.size() + "条：" + String.join("；", lines);
+    }
+
+    private Map<String, Object> asMap(Object o) {
+        if (o instanceof Map<?, ?> m) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                out.put(String.valueOf(e.getKey()), e.getValue());
+            }
+            return out;
+        }
+        return null;
     }
 
     // ---------- 动作执行（纯逻辑，可单测） ----------
@@ -513,8 +650,19 @@ public class TimetableAgentService {
         if (o instanceof Number n) {
             return n.intValue();
         }
-        if (o instanceof String s && s.matches("\\d+")) {
-            return Integer.parseInt(s);
+        if (o instanceof String s) {
+            String t = s.trim();
+            if (t.matches("\\d+")) {
+                return Integer.parseInt(t);
+            }
+            // 容错：模型可能输出"周三""星期四""周天"
+            String day = t.replace("星期", "").replace("周", "");
+            if (day.length() == 1) {
+                int idx = "一二三四五六日天".indexOf(day.charAt(0));
+                if (idx >= 0) {
+                    return idx == 7 ? 7 : idx + 1; // 天→7，日→7
+                }
+            }
         }
         return null;
     }
@@ -526,6 +674,28 @@ public class TimetableAgentService {
                 Integer v = intOrNull(item);
                 if (v != null) {
                     out.add(v);
+                }
+            }
+            return out;
+        }
+        // 容错：模型可能输出 "10-13周" / "10,12" 这类字符串
+        if (o instanceof String s) {
+            for (String token : s.split("[,，、\\s]+")) {
+                String t = token.replaceAll("周$", "").trim();
+                if (t.matches("\\d+")) {
+                    int v = Integer.parseInt(t);
+                    if (v >= 1 && v <= 30) {
+                        out.add(v);
+                    }
+                } else if (t.matches("\\d+-\\d+")) {
+                    String[] parts = t.split("-");
+                    int from = Integer.parseInt(parts[0]);
+                    int to = Integer.parseInt(parts[1]);
+                    for (int w = from; w <= to && w <= 30; w++) {
+                        if (w >= 1) {
+                            out.add(w);
+                        }
+                    }
                 }
             }
         }
@@ -629,5 +799,34 @@ public class TimetableAgentService {
           不要默认全选，actions 留空并在 reply 中追问具体节次；
         - 不确定时 actions 为空并在 reply 中说明缺少什么信息；
         - reply 用简洁中文。
+        """;
+
+    /** 工具循环版提示词：每步只输出一个 JSON（调用工具或 finish） */
+    private static final String SYSTEM_PROMPT_LOOP = """
+        你是课表调整助手，通过工具循环完成任务。
+        课表每行格式：周X 课程名 老师 A-B节 教室 C-D周（单节写作 A节，单周写作 C周）。
+
+        每一步只输出一个 JSON，二选一，不要 markdown 代码块，不要解释：
+        1. 调用工具：{"tool":"query|move_course|delete_course|add_course","args":{...}}
+        2. 结束并回复：{"finish":{"reply":"给用户的中文说明"}}
+
+        工具参数：
+        - query：无参数（返回当前课表摘要，用于回答"我周一有什么课"）
+        - move_course：{"courseName","fromDay","fromStartSection","fromEndSection",
+          "toDay","toStartSection","toEndSection","weeks","onConflict"}
+        - delete_course：{"courseName","day","startSection","endSection","weeks"}
+        - add_course：{"courseName","teacher","location","day","startSection",
+          "endSection","weeks","onConflict"}
+
+        规则：
+        - 只用于同一周内调整时用 move_course；跨周用 delete_course + add_course；
+        - 参数类型：星期必须用数字 1-7（不要写"周三"）；周次必须用数字数组（不要写"10-13周"）；
+        - "这周"=当前周，"下周"=当前周+1；
+        - 同一门课同一天出现多次时，必须用 fromStartSection/fromEndSection
+          （删除用 startSection/endSection）指明具体哪一节；不确定就 finish 追问；
+        - 写操作若返回"未执行/冲突"，根据 observation 决定：追问用户，
+          或改用 onConflict=replace/coexist 重试；
+        - 写操作会先变成提案，由用户确认后生效，你无需重复确认；
+        - 回答用简洁中文。
         """;
 }
