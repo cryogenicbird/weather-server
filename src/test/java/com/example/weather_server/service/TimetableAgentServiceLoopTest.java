@@ -60,6 +60,45 @@ class TimetableAgentServiceLoopTest {
     }
 
     @Test
+    void queryThenFinishAnswers() {
+        when(llm.chat(anyString(), anyString()))
+            .thenReturn("{\"tool\":\"query\",\"args\":{\"scope\":\"day\",\"day\":1}}")
+            .thenReturn("{\"finish\":{\"reply\":\"周一有编译原理 1-2 节\"}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周一 编译原理 何冬杰 1-2节 DZ216 1-14周\n"
+                + "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周",
+            12, msg("我周一有什么课"));
+
+        assertEquals("loop", r.get("mode"));
+        assertFalse((Boolean) r.get("changed"));
+        assertTrue(((String) r.get("reply")).contains("编译原理"));
+        String firstStep = ((List<?>) r.get("steps")).get(0).toString();
+        assertTrue(firstStep.contains("命中1条"));
+        assertTrue(firstStep.contains("编译原理"));
+    }
+
+    @Test
+    void queryThenWriteUsesObservation() {
+        when(llm.chat(anyString(), anyString()))
+            .thenReturn("{\"tool\":\"query\",\"args\":{\"scope\":\"course\","
+                + "\"courseName\":\"形势与政策5\"}}")
+            .thenReturn("{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","
+                + "\"fromDay\":3,\"fromStartSection\":6,\"fromEndSection\":7,"
+                + "\"toDay\":4,\"toStartSection\":1,\"toEndSection\":2,\"weeks\":[12]}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周三 形势与政策5 陈瀚渝 1-2节 DZ419 10-13周\n"
+                + "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周",
+            12, msg("把周三6-7节的形势与政策5挪到周四早八"));
+
+        assertEquals("loop", r.get("mode"));
+        assertTrue((Boolean) r.get("changed"));
+        assertTrue(((String) r.get("newTimetableText"))
+            .contains("周四 形势与政策5 陈瀚渝 1-2节 DZ419 12周"));
+    }
+
+    @Test
     void tolerantToChineseDayAndStringWeeks() {
         when(llm.chat(anyString(), anyString())).thenReturn(
             "{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","

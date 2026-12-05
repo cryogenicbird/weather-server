@@ -131,7 +131,7 @@ public class TimetableAgentService {
                 throw new IllegalArgumentException("循环输出缺少 tool/args");
             }
             switch (tool) {
-                case "query" -> steps.add("query → " + queryObservation(draft));
+                case "query" -> steps.add("query → " + queryObservation(draft, args));
                 case "move_course", "delete_course", "add_course" -> {
                     Map<String, Object> action = new LinkedHashMap<>(args);
                     action.put("type", tool);
@@ -174,11 +174,30 @@ public class TimetableAgentService {
         return resp;
     }
 
+    /**
+     * 循环版上下文：只给"目录摘要"，不塞完整课表。
+     * 模型需要明细时调用 query 工具，结果作为 observation 回灌——这才是 ReAct 的"查"。
+     */
     private String buildLoopUserContent(String text, int week,
                                         List<Map<String, String>> messages,
                                         List<String> steps) {
-        StringBuilder sb = new StringBuilder(buildUserContent(text, week, messages));
-        sb.append("\n\n【工具循环】\n");
+        StringBuilder sb = new StringBuilder();
+        sb.append("当前第").append(week).append("周。\n");
+        sb.append("课表目录（仅摘要，完整明细需用 query 查询）：\n");
+        sb.append(summarizeCatalog(text)).append("\n\n");
+
+        if (messages != null && !messages.isEmpty()) {
+            sb.append("对话：\n");
+            int from = Math.max(0, messages.size() - 7);
+            for (int i = from; i < messages.size(); i++) {
+                Map<String, String> m = messages.get(i);
+                sb.append("user".equals(m.get("role")) ? "用户: " : "助手: ")
+                    .append(m.get("content")).append("\n");
+            }
+            sb.append("\n");
+        }
+
+        sb.append("【工具循环】\n");
         if (steps.isEmpty()) {
             sb.append("尚未执行任何步骤。请输出下一步："
                 + "{\"tool\":\"...\",\"args\":{...}} 或 {\"finish\":{\"reply\":\"...\"}}");
@@ -192,20 +211,103 @@ public class TimetableAgentService {
         return sb.toString();
     }
 
-    private String queryObservation(String text) {
+    /** 目录摘要：条数、每天几条、去重后的课程名（足够模型决定"查什么"） */
+    private String summarizeCatalog(String text) {
         List<Course> courses = parse(text);
         if (courses.isEmpty()) {
             return "课表为空";
         }
-        List<String> lines = new ArrayList<>();
+        TreeSet<String> names = new TreeSet<>();
+        int[] perDay = new int[8];
         for (Course c : courses) {
-            if (lines.size() >= 20) {
-                lines.add("……（仅展示前 20 条）");
+            names.add(c.name());
+            if (c.day() >= 1 && c.day() <= 7) {
+                perDay[c.day()]++;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("共").append(courses.size()).append("条；每天：");
+        for (int d = 1; d <= 7; d++) {
+            if (perDay[d] > 0) {
+                sb.append("周").append(DAY_NAMES[d]).append("×").append(perDay[d]).append(" ");
+            }
+        }
+        sb.append("；课程名：").append(String.join("、", names));
+        return sb.toString();
+    }
+
+    /** 查询工具：按天 / 课程名 / 周次 / 全部，返回匹配的课表明细 */
+    private String queryObservation(String text, Map<String, Object> args) {
+        List<Course> courses = parse(text);
+        if (courses.isEmpty()) {
+            return "课表为空";
+        }
+        String scope = str(args.get("scope"));
+        if (scope == null) {
+            if (args.get("day") != null) {
+                scope = "day";
+            } else if (args.get("courseName") != null) {
+                scope = "course";
+            } else if (args.get("week") != null) {
+                scope = "week";
+            } else {
+                scope = "all";
+            }
+        }
+
+        List<Course> matched = new ArrayList<>();
+        switch (scope) {
+            case "day" -> {
+                Integer day = intOrNull(args.get("day"));
+                if (day == null) {
+                    return "query 缺少 day";
+                }
+                for (Course c : courses) {
+                    if (c.day() == day) {
+                        matched.add(c);
+                    }
+                }
+            }
+            case "course" -> {
+                String name = str(args.get("courseName"));
+                if (name == null) {
+                    return "query 缺少 courseName";
+                }
+                for (Course c : courses) {
+                    if (c.name().contains(name) || name.contains(c.name())) {
+                        matched.add(c);
+                    }
+                }
+            }
+            case "week" -> {
+                Integer week = intOrNull(args.get("week"));
+                if (week == null) {
+                    return "query 缺少 week";
+                }
+                for (Course c : courses) {
+                    if (week >= c.startWeek() && week <= c.endWeek()) {
+                        matched.add(c);
+                    }
+                }
+            }
+            case "all" -> matched.addAll(courses);
+            default -> {
+                return "query 的 scope 只支持 day/course/week/all";
+            }
+        }
+
+        if (matched.isEmpty()) {
+            return "没有匹配的课程（scope=" + scope + "）";
+        }
+        List<String> lines = new ArrayList<>();
+        for (Course c : matched) {
+            if (lines.size() >= 40) {
+                lines.add("……（还有更多，请缩小查询范围）");
                 break;
             }
             lines.add(c.toLine());
         }
-        return "共" + courses.size() + "条：" + String.join("；", lines);
+        return "命中" + matched.size() + "条：" + String.join("；", lines);
     }
 
     private Map<String, Object> asMap(Object o) {
@@ -811,7 +913,9 @@ public class TimetableAgentService {
         2. 结束并回复：{"finish":{"reply":"给用户的中文说明"}}
 
         工具参数：
-        - query：无参数（返回当前课表摘要，用于回答"我周一有什么课"）
+        - query：{"scope":"day|course|week|all","day":3,"courseName":"形势与政策5","week":12}
+          · scope=day 配合 day；scope=course 配合 courseName；
+            scope=week 配合 week；scope=all 返回全部明细
         - move_course：{"courseName","fromDay","fromStartSection","fromEndSection",
           "toDay","toStartSection","toEndSection","weeks","onConflict"}
         - delete_course：{"courseName","day","startSection","endSection","weeks"}
@@ -819,6 +923,8 @@ public class TimetableAgentService {
           "endSection","weeks","onConflict"}
 
         规则：
+        - 你的上下文只有【课表目录摘要】，没有完整明细；
+          回答查询或执行改动前，必须先调用 query 查到确切的行（节次/周次/教室），不要臆造；
         - 只用于同一周内调整时用 move_course；跨周用 delete_course + add_course；
         - 参数类型：星期必须用数字 1-7（不要写"周三"）；周次必须用数字数组（不要写"10-13周"）；
         - "这周"=当前周，"下周"=当前周+1；
