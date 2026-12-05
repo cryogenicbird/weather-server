@@ -119,6 +119,28 @@ class TimetableAgentServiceLoopTest {
     }
 
     @Test
+    void loopFinishReturnsMemoryUpdates() {
+        when(llm.chat(anyString(), anyString())).thenReturn(
+            "{\"finish\":{\"reply\":\"好的\",\"memory\":[\"用户偏好早八课\",\"用户是软工学生\"]}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周一 编译原理 何冬杰 1-2节 DZ216 1-14周", 12, msg("你好"));
+
+        assertEquals(2, ((List<?>) r.get("memoryUpdates")).size());
+    }
+
+    @Test
+    void singleShotReturnsMemoryUpdates() {
+        when(llm.chat(anyString(), anyString())).thenReturn(
+            "{\"reply\":\"好的\",\"actions\":[],\"memory\":[\"用户偏好下午的课\"]}");
+
+        Map<String, Object> r = service.chat(
+            "周一 编译原理 何冬杰 1-2节 DZ216 1-14周", 12, msg("你好"));
+
+        assertEquals(1, ((List<?>) r.get("memoryUpdates")).size());
+    }
+
+    @Test
     void invalidLoopOutputFallsBackToSingleShot() {
         ReflectionTestUtils.setField(service, "loopEnabled", true);
         when(llm.chat(anyString(), anyString()))

@@ -20,9 +20,9 @@ public class AgentController {
         this.agentService = agentService;
     }
 
-    @Operation(summary = "课表对话", description = "返回 reply、actions、warnings；有变更时附带 newTimetableText（待用户确认后保存）")
+    @Operation(summary = "课表对话", description = "返回 reply、actions、warnings、memoryUpdates；有变更时附带 newTimetableText（待用户确认后保存）")
     @PostMapping("/agent/chat")
     public Map<String, Object> chat(@RequestBody AgentRequest req) {
-        return agentService.chat(req.timetableText(), req.currentWeek(), req.messages());
+        return agentService.chat(req.timetableText(), req.currentWeek(), req.messages(), req.memory());
     }
 }

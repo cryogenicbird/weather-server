@@ -64,24 +64,33 @@ public class TimetableAgentService {
 
     public Map<String, Object> chat(String timetableText, Integer currentWeek,
                                     List<Map<String, String>> messages) {
+        return chat(timetableText, currentWeek, messages, List.of());
+    }
+
+    public Map<String, Object> chat(String timetableText, Integer currentWeek,
+                                    List<Map<String, String>> messages,
+                                    List<String> memory) {
         if (loopEnabled) {
             try {
-                return chatWithLoop(timetableText, currentWeek, messages);
+                return chatWithLoop(timetableText, currentWeek, messages, memory);
             } catch (Exception e) {
                 log.warn("agent 工具循环失败，回退单轮 workflow", e);
             }
         }
-        return chatSingle(timetableText, currentWeek, messages);
+        return chatSingle(timetableText, currentWeek, messages, memory);
     }
 
     private Map<String, Object> chatSingle(String timetableText, Integer currentWeek,
-                                           List<Map<String, String>> messages) {
+                                           List<Map<String, String>> messages,
+                                           List<String> memory) {
         int week = (currentWeek == null || currentWeek < 1) ? 1 : currentWeek;
-        String raw = llmClient.chat(SYSTEM_PROMPT, buildUserContent(timetableText, week, messages));
+        String raw = llmClient.chat(SYSTEM_PROMPT,
+            buildUserContent(timetableText, week, messages, memory));
         Map<String, Object> parsed = parseModelJson(raw);
 
         String reply = String.valueOf(parsed.getOrDefault("reply", ""));
         List<Map<String, Object>> actions = normalizeActions(parsed.get("actions"));
+        List<String> memoryUpdates = toStringList(parsed.get("memory"));
 
         ApplyResult result;
         try {
@@ -97,6 +106,7 @@ public class TimetableAgentService {
         resp.put("baseVersion", timetableText == null ? 0 : timetableText.hashCode());
         resp.put("reply", reply);
         resp.put("actions", actions);
+        resp.put("memoryUpdates", memoryUpdates);
         resp.put("changed", result.changed());
         resp.put("warnings", result.warnings());
         resp.put("conflicts", result.conflicts());
@@ -110,6 +120,12 @@ public class TimetableAgentService {
 
     Map<String, Object> chatWithLoop(String timetableText, Integer currentWeek,
                                      List<Map<String, String>> messages) {
+        return chatWithLoop(timetableText, currentWeek, messages, List.of());
+    }
+
+    Map<String, Object> chatWithLoop(String timetableText, Integer currentWeek,
+                                     List<Map<String, String>> messages,
+                                     List<String> memory) {
         int week = (currentWeek == null || currentWeek < 1) ? 1 : currentWeek;
         String draft = timetableText == null ? "" : timetableText;
         int baseVersion = timetableText == null ? 0 : timetableText.hashCode();
@@ -117,7 +133,7 @@ public class TimetableAgentService {
 
         for (int step = 1; step <= MAX_LOOP_STEPS; step++) {
             String raw = llmClient.chat(SYSTEM_PROMPT_LOOP,
-                buildLoopUserContent(draft, week, messages, steps));
+                buildLoopUserContent(draft, week, messages, memory, steps));
             log.debug("agent loop step {} 输出: {}", step, raw);
             Map<String, Object> parsed = parseModelJson(raw);
 
@@ -125,7 +141,9 @@ public class TimetableAgentService {
             if (finish instanceof Map<?, ?> f) {
                 Object replyObj = f.get("reply");
                 String reply = replyObj == null ? "" : String.valueOf(replyObj);
-                return loopResult(reply, false, null, List.of(), List.of(), List.of(), steps, baseVersion);
+                List<String> updates = toStringList(f.get("memory"));
+                return loopResult(reply, false, null, List.of(), List.of(), List.of(),
+                    steps, baseVersion, updates);
             }
 
             String tool = str(parsed.get("tool"));
@@ -143,7 +161,8 @@ public class TimetableAgentService {
                         // 首个写变更即挂起为提案，等待用户确认
                         return loopResult("已生成课表调整方案，请确认",
                             true, result.text(), List.of(action),
-                            result.warnings(), result.conflicts(), steps, baseVersion);
+                            result.warnings(), result.conflicts(), steps, baseVersion,
+                            List.of());
                     }
                     String obs = "未执行";
                     if (!result.warnings().isEmpty()) {
@@ -162,12 +181,14 @@ public class TimetableAgentService {
                                            List<String> warnings,
                                            List<Map<String, Object>> conflicts,
                                            List<String> steps,
-                                           int baseVersion) {
+                                           int baseVersion,
+                                           List<String> memoryUpdates) {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("code", 0);
         resp.put("baseVersion", baseVersion);
         resp.put("reply", reply);
         resp.put("actions", actions);
+        resp.put("memoryUpdates", memoryUpdates);
         resp.put("changed", changed);
         resp.put("warnings", warnings);
         resp.put("conflicts", conflicts);
@@ -185,11 +206,14 @@ public class TimetableAgentService {
      */
     private String buildLoopUserContent(String text, int week,
                                         List<Map<String, String>> messages,
+                                        List<String> memory,
                                         List<String> steps) {
         StringBuilder sb = new StringBuilder();
         sb.append("当前第").append(week).append("周。\n");
         sb.append("课表目录（仅摘要，完整明细需用 query 查询）：\n");
         sb.append(summarizeCatalog(text)).append("\n\n");
+
+        appendMemory(sb, memory);
 
         if (messages != null && !messages.isEmpty()) {
             sb.append("对话：\n");
@@ -324,6 +348,49 @@ public class TimetableAgentService {
             return out;
         }
         return null;
+    }
+
+    /** 解析模型返回的 memory 数组（最多 5 条，每条 ≤100 字） */
+    private List<String> toStringList(Object o) {
+        List<String> out = new ArrayList<>();
+        if (o instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof String s && !s.isBlank()) {
+                    String t = s.trim();
+                    if (t.length() > 100) {
+                        t = t.substring(0, 100);
+                    }
+                    out.add(t);
+                    if (out.size() >= 5) {
+                        break;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 把用户长期记忆拼进 prompt（最多 20 条，每条 ≤100 字） */
+    private void appendMemory(StringBuilder sb, List<String> memory) {
+        if (memory == null || memory.isEmpty()) {
+            return;
+        }
+        sb.append("用户长期记忆（永久，可能过时，仅作参考）：\n");
+        int count = 0;
+        for (String m : memory) {
+            if (m == null || m.isBlank()) {
+                continue;
+            }
+            String t = m.trim();
+            if (t.length() > 100) {
+                t = t.substring(0, 100);
+            }
+            sb.append("- ").append(t).append("\n");
+            if (++count >= 20) {
+                break;
+            }
+        }
+        sb.append("\n");
     }
 
     // ---------- 动作执行（纯逻辑，可单测） ----------
@@ -812,9 +879,16 @@ public class TimetableAgentService {
     // ---------- LLM 输入 / 输出处理 ----------
 
     private String buildUserContent(String text, int week, List<Map<String, String>> messages) {
+        return buildUserContent(text, week, messages, List.of());
+    }
+
+    private String buildUserContent(String text, int week,
+                                    List<Map<String, String>> messages,
+                                    List<String> memory) {
         StringBuilder sb = new StringBuilder();
         sb.append("当前第").append(week).append("周。\n当前课表：\n");
         sb.append(text == null || text.isBlank() ? "（空）" : text).append("\n\n");
+        appendMemory(sb, memory);
         if (messages != null && messages.size() > 1) {
             sb.append("最近对话：\n");
             int from = Math.max(0, messages.size() - 7);
@@ -875,7 +949,7 @@ public class TimetableAgentService {
         课表每行格式：周X 课程名 老师 A-B节 教室 C-D周（单节写作 A节，单周写作 C周）。
 
         只输出一个 JSON 对象，不要 markdown 代码块，不要任何解释：
-        {"reply":"给用户的中文说明","actions":[...]}
+        {"reply":"给用户的中文说明","actions":[...],"memory":["长期信息"]}
 
         允许的动作：
         1. move_course：
@@ -904,6 +978,8 @@ public class TimetableAgentService {
           指明要移动的是哪一节；delete_course 用 startSection/endSection 指明。
           如果用户没说清是哪一节（例如只说"把周三的形势与政策挪走"），
           不要默认全选，actions 留空并在 reply 中追问具体节次；
+        - 当用户透露稳定的长期信息（称呼、偏好、固定约束等）时，额外输出 memory 数组
+          （每条≤30字、最多3条）；一次性指令不要写入；没有可省略 memory 字段；
         - 不确定时 actions 为空并在 reply 中说明缺少什么信息；
         - reply 用简洁中文。
         """;
@@ -915,7 +991,7 @@ public class TimetableAgentService {
 
         每一步只输出一个 JSON，二选一，不要 markdown 代码块，不要解释：
         1. 调用工具：{"tool":"query|move_course|delete_course|add_course","args":{...}}
-        2. 结束并回复：{"finish":{"reply":"给用户的中文说明"}}
+        2. 结束并回复：{"finish":{"reply":"给用户的中文说明","memory":["长期信息"]}}
 
         工具参数：
         - query：{"scope":"day|course|week|all","day":3,"courseName":"形势与政策5","week":12}
@@ -938,6 +1014,8 @@ public class TimetableAgentService {
         - 写操作若返回"未执行/冲突"，根据 observation 决定：追问用户，
           或改用 onConflict=replace/coexist 重试；
         - 写操作会先变成提案，由用户确认后生效，你无需重复确认；
+        - 当用户透露稳定的长期信息（称呼、偏好、固定约束等）时，在 finish 里额外输出
+          memory 数组（每条≤30字、最多3条）；一次性指令不要写入；没有可省略；
         - 回答用简洁中文。
         """;
 }
