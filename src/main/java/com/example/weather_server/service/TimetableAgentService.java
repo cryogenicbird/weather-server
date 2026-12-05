@@ -93,6 +93,8 @@ public class TimetableAgentService {
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("code", 0);
+        // 课表版本：前端确认提案前比对，防止基于旧课表落盘
+        resp.put("baseVersion", timetableText == null ? 0 : timetableText.hashCode());
         resp.put("reply", reply);
         resp.put("actions", actions);
         resp.put("changed", result.changed());
@@ -110,6 +112,7 @@ public class TimetableAgentService {
                                      List<Map<String, String>> messages) {
         int week = (currentWeek == null || currentWeek < 1) ? 1 : currentWeek;
         String draft = timetableText == null ? "" : timetableText;
+        int baseVersion = timetableText == null ? 0 : timetableText.hashCode();
         List<String> steps = new ArrayList<>();
 
         for (int step = 1; step <= MAX_LOOP_STEPS; step++) {
@@ -122,7 +125,7 @@ public class TimetableAgentService {
             if (finish instanceof Map<?, ?> f) {
                 Object replyObj = f.get("reply");
                 String reply = replyObj == null ? "" : String.valueOf(replyObj);
-                return loopResult(reply, false, null, List.of(), List.of(), List.of(), steps);
+                return loopResult(reply, false, null, List.of(), List.of(), List.of(), steps, baseVersion);
             }
 
             String tool = str(parsed.get("tool"));
@@ -140,7 +143,7 @@ public class TimetableAgentService {
                         // 首个写变更即挂起为提案，等待用户确认
                         return loopResult("已生成课表调整方案，请确认",
                             true, result.text(), List.of(action),
-                            result.warnings(), result.conflicts(), steps);
+                            result.warnings(), result.conflicts(), steps, baseVersion);
                     }
                     String obs = "未执行";
                     if (!result.warnings().isEmpty()) {
@@ -158,9 +161,11 @@ public class TimetableAgentService {
                                            List<Map<String, Object>> actions,
                                            List<String> warnings,
                                            List<Map<String, Object>> conflicts,
-                                           List<String> steps) {
+                                           List<String> steps,
+                                           int baseVersion) {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("code", 0);
+        resp.put("baseVersion", baseVersion);
         resp.put("reply", reply);
         resp.put("actions", actions);
         resp.put("changed", changed);
