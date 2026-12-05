@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
@@ -25,7 +27,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void writeToolSuspendsAsProposal() {
-        when(llm.chat(anyString(), anyString())).thenReturn(
+        when(llm.chatJson(anyString(), anyString())).thenReturn(
             "{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","
                 + "\"fromDay\":3,\"fromStartSection\":6,\"fromEndSection\":7,"
                 + "\"toDay\":4,\"toStartSection\":1,\"toEndSection\":2,\"weeks\":[12]}}");
@@ -44,7 +46,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void conflictObservationThenFinish() {
-        when(llm.chat(anyString(), anyString()))
+        when(llm.chatJson(anyString(), anyString()))
             .thenReturn("{\"tool\":\"add_course\",\"args\":{\"courseName\":\"形势与政策5\","
                 + "\"teacher\":\"-\",\"location\":\"DZ419\",\"day\":1,"
                 + "\"startSection\":1,\"endSection\":2,\"weeks\":[12]}}")
@@ -61,7 +63,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void queryThenFinishAnswers() {
-        when(llm.chat(anyString(), anyString()))
+        when(llm.chatJson(anyString(), anyString()))
             .thenReturn("{\"tool\":\"query\",\"args\":{\"scope\":\"day\",\"day\":1}}")
             .thenReturn("{\"finish\":{\"reply\":\"周一有编译原理 1-2 节\"}}");
 
@@ -80,7 +82,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void queryThenWriteUsesObservation() {
-        when(llm.chat(anyString(), anyString()))
+        when(llm.chatJson(anyString(), anyString()))
             .thenReturn("{\"tool\":\"query\",\"args\":{\"scope\":\"course\","
                 + "\"courseName\":\"形势与政策5\"}}")
             .thenReturn("{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","
@@ -100,7 +102,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void tolerantToChineseDayAndStringWeeks() {
-        when(llm.chat(anyString(), anyString())).thenReturn(
+        when(llm.chatJson(anyString(), anyString())).thenReturn(
             "{\"tool\":\"move_course\",\"args\":{\"courseName\":\"形势与政策5\","
                 + "\"fromDay\":\"周三\",\"fromStartSection\":6,\"fromEndSection\":7,"
                 + "\"toDay\":\"周四\",\"toStartSection\":1,\"toEndSection\":2,"
@@ -120,7 +122,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void loopFinishReturnsMemoryUpdates() {
-        when(llm.chat(anyString(), anyString())).thenReturn(
+        when(llm.chatJson(anyString(), anyString())).thenReturn(
             "{\"finish\":{\"reply\":\"好的\",\"memory\":[\"用户偏好早八课\",\"用户是软工学生\"]}}");
 
         Map<String, Object> r = service.chatWithLoop(
@@ -131,7 +133,7 @@ class TimetableAgentServiceLoopTest {
 
     @Test
     void singleShotReturnsMemoryUpdates() {
-        when(llm.chat(anyString(), anyString())).thenReturn(
+        when(llm.chatJson(anyString(), anyString())).thenReturn(
             "{\"reply\":\"好的\",\"actions\":[],\"memory\":[\"用户偏好下午的课\"]}");
 
         Map<String, Object> r = service.chat(
@@ -141,9 +143,22 @@ class TimetableAgentServiceLoopTest {
     }
 
     @Test
+    void invalidThenValidJsonIsRetried() {
+        when(llm.chatJson(anyString(), anyString()))
+            .thenReturn("not json")
+            .thenReturn("{\"reply\":\"好的\",\"actions\":[]}");
+
+        Map<String, Object> r = service.chat(
+            "周一 编译原理 何冬杰 1-2节 DZ216 1-14周", 12, msg("你好"));
+
+        assertEquals("好的", r.get("reply"));
+        verify(llm, times(2)).chatJson(anyString(), anyString());
+    }
+
+    @Test
     void invalidLoopOutputFallsBackToSingleShot() {
         ReflectionTestUtils.setField(service, "loopEnabled", true);
-        when(llm.chat(anyString(), anyString()))
+        when(llm.chatJson(anyString(), anyString()))
             .thenReturn("not json")
             .thenReturn("{\"reply\":\"好的\",\"actions\":[]}");
 

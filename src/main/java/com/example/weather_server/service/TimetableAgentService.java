@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,6 +34,10 @@ public class TimetableAgentService {
 
     private static final Set<String> ALLOWED_ACTIONS =
         Set.of("move_course", "delete_course", "add_course", "query");
+
+    /** 循环模式下允许模型调用的工具 */
+    private static final Set<String> ALLOWED_LOOP_TOOLS =
+        Set.of("query", "move_course", "delete_course", "add_course");
 
     private static final Logger log = LoggerFactory.getLogger(TimetableAgentService.class);
     private static final int MAX_LOOP_STEPS = 5;
@@ -84,9 +89,12 @@ public class TimetableAgentService {
                                            List<Map<String, String>> messages,
                                            List<String> memory) {
         int week = (currentWeek == null || currentWeek < 1) ? 1 : currentWeek;
-        String raw = llmClient.chat(SYSTEM_PROMPT,
-            buildUserContent(timetableText, week, messages, memory));
-        Map<String, Object> parsed = parseModelJson(raw);
+        Map<String, Object> parsed = chatJsonWithRetry(SYSTEM_PROMPT,
+            buildUserContent(timetableText, week, messages, memory), p -> {
+                if (!p.containsKey("reply") && !p.containsKey("actions")) {
+                    throw new IllegalArgumentException("缺少 reply/actions");
+                }
+            });
 
         String reply = String.valueOf(parsed.getOrDefault("reply", ""));
         List<Map<String, Object>> actions = normalizeActions(parsed.get("actions"));
@@ -132,10 +140,26 @@ public class TimetableAgentService {
         List<String> steps = new ArrayList<>();
 
         for (int step = 1; step <= MAX_LOOP_STEPS; step++) {
-            String raw = llmClient.chat(SYSTEM_PROMPT_LOOP,
-                buildLoopUserContent(draft, week, messages, memory, steps));
-            log.debug("agent loop step {} 输出: {}", step, raw);
-            Map<String, Object> parsed = parseModelJson(raw);
+            Map<String, Object> parsed = chatJsonWithRetry(SYSTEM_PROMPT_LOOP,
+                buildLoopUserContent(draft, week, messages, memory, steps), p -> {
+                    if (p.containsKey("finish")) {
+                        if (!(p.get("finish") instanceof Map)) {
+                            throw new IllegalArgumentException("finish 必须是对象");
+                        }
+                        return;
+                    }
+                    if (!(p.get("tool") instanceof String)) {
+                        throw new IllegalArgumentException("缺少 tool");
+                    }
+                    if (!(p.get("args") instanceof Map)) {
+                        throw new IllegalArgumentException("缺少 args");
+                    }
+                    String tool = String.valueOf(p.get("tool"));
+                    if (!ALLOWED_LOOP_TOOLS.contains(tool)) {
+                        throw new IllegalArgumentException("未知工具：" + tool);
+                    }
+                });
+            log.debug("agent loop step {} 输出: {}", step, parsed);
 
             Object finish = parsed.get("finish");
             if (finish instanceof Map<?, ?> f) {
@@ -903,6 +927,31 @@ public class TimetableAgentService {
             sb.append("用户最新指令：").append(messages.get(messages.size() - 1).get("content"));
         }
         return sb.toString();
+    }
+
+    /**
+     * JSON 模式调用 + 结构校验；不合法时带错误反馈重试一次，仍失败则抛异常。
+     * 注意：DeepSeek json_object 只保证语法，字段/枚举仍需这里校验。
+     */
+    private Map<String, Object> chatJsonWithRetry(String systemPrompt, String userContent,
+                                                  Consumer<Map<String, Object>> validator) {
+        String feedback = "";
+        Exception last = null;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            String raw = llmClient.chatJson(systemPrompt, userContent + feedback);
+            try {
+                Map<String, Object> parsed = parseModelJson(raw);
+                validator.accept(parsed);
+                return parsed;
+            } catch (Exception e) {
+                last = e;
+                log.warn("模型输出不合法（第 {} 次）：{}", attempt, e.getMessage());
+                feedback = "\n\n上一次输出不符合要求：" + e.getMessage()
+                    + "。请只输出合法 JSON。";
+            }
+        }
+        throw new IllegalArgumentException("模型连续输出不合法 JSON："
+            + (last == null ? "" : last.getMessage()), last);
     }
 
     private Map<String, Object> parseModelJson(String raw) {
