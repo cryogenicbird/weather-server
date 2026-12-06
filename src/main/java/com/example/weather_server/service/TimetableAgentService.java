@@ -1,8 +1,12 @@
 package com.example.weather_server.service;
 
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -41,6 +45,14 @@ public class TimetableAgentService {
 
     private static final Logger log = LoggerFactory.getLogger(TimetableAgentService.class);
     private static final int MAX_LOOP_STEPS = 5;
+    private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
+    private static final DateTimeFormatter NOW_FMT =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm EEEE", Locale.CHINA);
+
+    /** 当前准确时间（模型本身不知道今天几号，必须在 prompt 里给） */
+    private static String nowText() {
+        return LocalDateTime.now(ZONE).format(NOW_FMT);
+    }
 
     private final LlmClient llmClient;
 
@@ -112,6 +124,8 @@ public class TimetableAgentService {
         resp.put("code", 0);
         // 课表版本：前端确认提案前比对，防止基于旧课表落盘
         resp.put("baseVersion", timetableText == null ? 0 : timetableText.hashCode());
+        // 诊断字段：full = 单轮模式（prompt 带完整课表）；loop 模式返回 catalog
+        resp.put("promptMode", "full");
         resp.put("reply", reply);
         resp.put("actions", actions);
         resp.put("memoryUpdates", memoryUpdates);
@@ -210,6 +224,8 @@ public class TimetableAgentService {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("code", 0);
         resp.put("baseVersion", baseVersion);
+        // 诊断字段：catalog = 循环模式（prompt 只有目录，明细靠 query 工具）
+        resp.put("promptMode", "catalog");
         resp.put("reply", reply);
         resp.put("actions", actions);
         resp.put("memoryUpdates", memoryUpdates);
@@ -234,6 +250,7 @@ public class TimetableAgentService {
                                         List<String> steps) {
         StringBuilder sb = new StringBuilder();
         sb.append("当前第").append(week).append("周。\n");
+        sb.append("当前时间：").append(nowText()).append("（Asia/Shanghai）\n");
         sb.append("课表目录（仅摘要，完整明细需用 query 查询）：\n");
         sb.append(summarizeCatalog(text)).append("\n\n");
 
@@ -910,7 +927,9 @@ public class TimetableAgentService {
                                     List<Map<String, String>> messages,
                                     List<String> memory) {
         StringBuilder sb = new StringBuilder();
-        sb.append("当前第").append(week).append("周。\n当前课表：\n");
+        sb.append("当前第").append(week).append("周。\n");
+        sb.append("当前时间：").append(nowText()).append("（Asia/Shanghai）\n");
+        sb.append("当前课表：\n");
         sb.append(text == null || text.isBlank() ? "（空）" : text).append("\n\n");
         appendMemory(sb, memory);
         if (messages != null && messages.size() > 1) {
