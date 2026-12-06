@@ -14,6 +14,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: maven
       # Windows 提交的文件没有执行权限，Linux 上先授权（经典坑）
       - name: 授权 mvnw 可执行
         run: chmod +x mvnw
@@ -25,7 +26,26 @@ jobs:
           mkdir -p src/test/resources
           openssl genpkey -algorithm ED25519 -out src/test/resources/ed25519-private.pem
           openssl pkey -in src/test/resources/ed25519-private.pem -pubout -out src/test/resources/ed25519-public.pem
+      # Maven Central 对 GitHub Actions 共享出口 IP 限流（429 Too Many Requests），
+      # 重跑无效；CI 统一走 Google 镜像，依赖命中 setup-java 缓存时不会发起下载
+      - name: 配置 Maven 镜像
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>Google Maven Central Mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
       - name: 编译 + 测试
-        # mvnw 会从 Maven Central 下载发行包，CI 网络抖动时偶发 wget 失败；
-        # 失败则回退到 runner 预装的 Maven（版本差异对本项目测试无影响）
+        # mvnw 用 wget 直连 Maven Central 下载 Maven 发行包，同样被 429；
+        # MVNW_REPOURL 让发行包也走镜像。仍保留预装 Maven 兜底（同样读取 ~/.m2/settings.xml）
+        env:
+          MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
         run: ./mvnw -B test || mvn -B test
