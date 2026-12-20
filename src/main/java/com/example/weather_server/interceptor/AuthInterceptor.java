@@ -16,12 +16,17 @@ public class AuthInterceptor implements HandlerInterceptor {
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
             throws Exception {
         String auth = request.getHeader("Authorization");
-        if (auth == null || !auth.startsWith("Bearer ") || !UserJwt.verify(auth.substring(7))) {
+        String subject = null;
+        if (auth != null && auth.startsWith("Bearer ")) {
+            subject = UserJwt.verifyAndGetSubject(auth.substring(7));
+        }
+        if (subject == null || subject.isBlank()) {
             response.setStatus(401);
             response.setContentType("application/json;charset=UTF-8");
             response.getWriter().write("{\"code\":4003,\"message\":\"未登录或登录已过期\"}");
             return false;   // 不放行：请求到不了 Controller
         }
+        request.setAttribute("authUsername", subject);
         return true;
     }
 }

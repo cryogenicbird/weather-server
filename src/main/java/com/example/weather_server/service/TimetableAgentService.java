@@ -91,6 +91,7 @@ public class TimetableAgentService {
             try {
                 return chatWithLoop(timetableText, currentWeek, messages, memory);
             } catch (Exception e) {
+                LlmCallRecorder.markFallback();
                 log.warn("agent 工具循环失败，回退单轮 workflow", e);
             }
         }
@@ -152,6 +153,12 @@ public class TimetableAgentService {
         String draft = timetableText == null ? "" : timetableText;
         int baseVersion = timetableText == null ? 0 : timetableText.hashCode();
         List<String> steps = new ArrayList<>();
+        // 跨周 move_course 需要 delete_course + add_course：delete 先应用到提案草稿，
+        // 继续让模型补 add，最后合并成一个提案返回；其它首个写操作仍立即挂起。
+        List<Map<String, Object>> pendingActions = new ArrayList<>();
+        List<String> pendingWarnings = new ArrayList<>();
+        List<Map<String, Object>> pendingConflicts = new ArrayList<>();
+        boolean pendingWriteFailed = false;
 
         for (int step = 1; step <= MAX_LOOP_STEPS; step++) {
             Map<String, Object> parsed = chatJsonWithRetry(SYSTEM_PROMPT_LOOP,
@@ -180,6 +187,17 @@ public class TimetableAgentService {
                 Object replyObj = f.get("reply");
                 String reply = replyObj == null ? "" : String.valueOf(replyObj);
                 List<String> updates = toStringList(f.get("memory"));
+                if (!pendingActions.isEmpty()) {
+                    if (pendingWriteFailed) {
+                        // 跨周 delete 成功但后续 add 失败：不要返回只有 delete 的半截提案。
+                        return loopResult("未能完整执行跨周调整，课表未修改，请确认后重试。",
+                            false, null, List.of(), pendingWarnings, pendingConflicts,
+                            steps, baseVersion, updates);
+                    }
+                    return loopResult(reply, true, draft, new ArrayList<>(pendingActions),
+                        new ArrayList<>(pendingWarnings), new ArrayList<>(pendingConflicts),
+                        steps, baseVersion, updates);
+                }
                 return loopResult(reply, false, null, List.of(), List.of(), List.of(),
                     steps, baseVersion, updates);
             }
@@ -196,11 +214,35 @@ public class TimetableAgentService {
                     action.put("type", tool);
                     ApplyResult result = applyActions(draft, week, List.of(action));
                     if (result.changed()) {
-                        // 首个写变更即挂起为提案，等待用户确认
+                        if (!pendingActions.isEmpty()) {
+                            // 跨周第二段 add：与已挂起的 delete 合并成一个提案。
+                            pendingActions.add(action);
+                            pendingWarnings.addAll(result.warnings());
+                            pendingConflicts.addAll(result.conflicts());
+                            pendingWriteFailed = false;
+                            steps.add(tool + " → 已应用");
+                            return loopResult("已生成课表调整方案，请确认",
+                                true, result.text(), new ArrayList<>(pendingActions),
+                                new ArrayList<>(pendingWarnings), new ArrayList<>(pendingConflicts),
+                                steps, baseVersion, List.of());
+                        }
+                        if ("delete_course".equals(tool)) {
+                            // 删除先不返回：跨周还需模型补 add_course；若模型直接 finish，也会把 delete 作为提案返回。
+                            pendingActions.add(action);
+                            pendingWarnings.addAll(result.warnings());
+                            pendingConflicts.addAll(result.conflicts());
+                            draft = result.text();
+                            steps.add(tool + " → 已应用，继续 add_course 或 finish");
+                            continue;
+                        }
+                        // 首个 move/add 写变更仍立即挂起为提案，等待用户确认
                         return loopResult("已生成课表调整方案，请确认",
                             true, result.text(), List.of(action),
                             result.warnings(), result.conflicts(), steps, baseVersion,
                             List.of());
+                    }
+                    if (!pendingActions.isEmpty()) {
+                        pendingWriteFailed = true;
                     }
                     String obs = "未执行";
                     if (!result.warnings().isEmpty()) {
@@ -210,6 +252,17 @@ public class TimetableAgentService {
                 }
                 default -> throw new IllegalArgumentException("未知工具：" + tool);
             }
+        }
+        if (!pendingActions.isEmpty()) {
+            if (pendingWriteFailed) {
+                return loopResult("未能完整执行跨周调整，课表未修改，请确认后重试。",
+                    false, null, List.of(), pendingWarnings, pendingConflicts,
+                    steps, baseVersion, List.of());
+            }
+            return loopResult("工具循环达到最大步数，已保留当前提案，请确认。",
+                true, draft, new ArrayList<>(pendingActions),
+                new ArrayList<>(pendingWarnings), new ArrayList<>(pendingConflicts),
+                steps, baseVersion, List.of());
         }
         throw new IllegalStateException("工具循环达到最大步数 " + MAX_LOOP_STEPS);
     }
@@ -965,6 +1018,9 @@ public class TimetableAgentService {
             } catch (Exception e) {
                 last = e;
                 log.warn("模型输出不合法（第 {} 次）：{}", attempt, e.getMessage());
+                if (attempt < 2) {
+                    LlmCallRecorder.recordRetry();
+                }
                 feedback = "\n\n上一次输出不符合要求：" + e.getMessage()
                     + "。请只输出合法 JSON。";
             }
@@ -1025,6 +1081,12 @@ public class TimetableAgentService {
         - 只用于【同一周内】调整星期/节次；跨周（如"这周→下周"）请改用 delete_course + add_course
         - fromDay 可选（1-7，1=周一）；weeks 省略=整门课移动；weeks=[12] 表示只调整第 12 周
         - "这周"用输入中的当前周数字；"下周"=当前周+1
+        - 周次语义先分清：
+          · 用户明确说"这周/本周某天…，下周某天…"=跨周调整，直接 delete_course + add_course，不要追问"只改本周还是整门课"
+          · 只说"这周三/本周三"且没说明"只改这一次"也没说下周：可能是本周一次，也可能整门课；actions 留空，reply 追问"只改本周一次，还是整门课/每周？"
+            例如"这周三早八的大学英语挪到周五早八"没有"只改本周/只改第X周"，也必须先追问，不能直接按当前周 move
+          · 用户说"这周的某门课改到周X"且上下文明显是本周：按当前周执行，不要额外追问
+          · 只说"周三/周五"没带"这周/本周"：沿用 weeks 省略=整门课，不要额外追问
         2. delete_course：
         {"type":"delete_course","courseName":"课程名","day":5,"startSection":6,"endSection":7,"weeks":[12]}
         - day/weeks 省略 = 整门课删除；同一天同一门课有多次时，用 startSection/endSection 指明删哪一节
@@ -1037,6 +1099,7 @@ public class TimetableAgentService {
           此时 reply 要明确告诉用户被哪门课占用，并询问：删除原课、并存显示、还是取消
         - "replace"：先删除目标时段冲突的课程（按周拆分），再执行本次动作
         - "coexist"：允许两门课重叠（前端并排显示）
+        - 默认必须是 block；用户没有明确同意"替换/并存"时，不要主动用 replace/coexist
         - 如果对话历史显示用户已选择"删掉/并存"，请设置对应的 onConflict 后重试动作
 
         规则：
@@ -1075,12 +1138,20 @@ public class TimetableAgentService {
         - 你的上下文只有【课表目录摘要】，没有完整明细；
           回答查询或执行改动前，必须先调用 query 查到确切的行（节次/周次/教室），不要臆造；
         - 只用于同一周内调整时用 move_course；跨周用 delete_course + add_course；
+          跨周时 delete 后必须继续调用 add_course，不要只 delete 就 finish，系统会合并成一个提案；
         - 参数类型：星期必须用数字 1-7（不要写"周三"）；周次必须用数字数组（不要写"10-13周"）；
         - "这周"=当前周，"下周"=当前周+1；
+        - 周次语义先分清：
+          · 用户明确说"这周/本周某天…，下周某天…"=跨周调整，直接 delete_course + add_course，不要追问"只改本周还是整门课"
+          · 只说"这周三/本周三"且没说明"只改这一次"也没说下周：可能是本周一次，也可能整门课；用 finish 追问"只改本周一次，还是整门课/每周？"，不要调用写工具
+            例如"这周三早八的大学英语挪到周五早八"没有"只改本周/只改第X周"，也必须先追问，不能直接按当前周 move
+          · 用户说"这周的某门课改到周X"且上下文明显是本周：按当前周执行，不要额外追问
+          · 只说"周三/周五"没带"这周/本周"：沿用 weeks 省略=整门课，不要额外追问
         - 同一门课同一天出现多次时，必须用 fromStartSection/fromEndSection
           （删除用 startSection/endSection）指明具体哪一节；不确定就 finish 追问；
+        - onConflict 默认 block；用户没有明确同意"替换/并存"时，不要主动用 replace/coexist；
         - 写操作若返回"未执行/冲突"，根据 observation 决定：追问用户，
-          或改用 onConflict=replace/coexist 重试；
+          或改用 onConflict=replace/coexist 重试（只有用户已明确选择时）；
         - 写操作会先变成提案，由用户确认后生效，你无需重复确认；
         - 当用户透露稳定的长期信息（称呼、偏好、固定约束等）时，在 finish 里额外输出
           memory 数组（每条≤30字、最多3条）；一次性指令不要写入；没有可省略；

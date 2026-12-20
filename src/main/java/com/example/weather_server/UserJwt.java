@@ -33,28 +33,37 @@ public final class UserJwt {
             throw new IllegalStateException("用户 token 签名失败", e);
         }
     }
-    /** 验签 + 过期检查：签名对且未过期才算有效 */
-    public static boolean verify(String token) {
+    /** 验签 + 过期检查 + 取用户名；任何异常/缺 sub 都返回 null。 */
+    public static String verifyAndGetSubject(String token) {
         try {
             String[] parts = token.split("\\.");
             if (parts.length != 3) {
-                return false;
+                return null;
             }
         // ① 验签：签名对不上 = 伪造/篡改
             Signature verifier = Signature.getInstance("Ed25519");
             verifier.initVerify(Pemkey.loadPublicKey());
             verifier.update((parts[0] + "." + parts[1]).getBytes(StandardCharsets.UTF_8));
             if (!verifier.verify(Base64.getUrlDecoder().decode(parts[2]))) {
-                return false;
+                return null;
             }
         // ② 过期检查：一年后 token 自动作废
             String payloadJson = new String(
                 Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8);
-            long exp = new ObjectMapper().readTree(payloadJson).get("exp").asLong();
-            return exp > System.currentTimeMillis() / 1000;
-    } 
-        catch (Exception e) {
-            return false;   // 任何异常都视为无效 token
+            var payload = new ObjectMapper().readTree(payloadJson);
+            long exp = payload.get("exp").asLong();
+            if (exp <= System.currentTimeMillis() / 1000) {
+                return null;
+            }
+            var sub = payload.get("sub");
+            return sub == null ? null : sub.asString();
+        } catch (Exception e) {
+            return null;   // 任何异常都视为无效 token
+        }
     }
-}
+
+    /** 验签 + 过期检查：签名对且未过期才算有效 */
+    public static boolean verify(String token) {
+        return verifyAndGetSubject(token) != null;
+    }
 }

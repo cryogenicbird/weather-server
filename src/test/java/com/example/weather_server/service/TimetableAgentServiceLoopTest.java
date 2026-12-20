@@ -45,6 +45,26 @@ class TimetableAgentServiceLoopTest {
     }
 
     @Test
+    void crossWeekDeleteThenAddMergesIntoOneProposal() {
+        when(llm.chatJson(anyString(), anyString()))
+            .thenReturn("{\"tool\":\"delete_course\",\"args\":{\"courseName\":\"形势与政策5\","
+                + "\"day\":3,\"startSection\":6,\"endSection\":7,\"weeks\":[10]}}")
+            .thenReturn("{\"tool\":\"add_course\",\"args\":{\"courseName\":\"形势与政策5\","
+                + "\"teacher\":\"陈瀚渝\",\"location\":\"DZ419\",\"day\":4,"
+                + "\"startSection\":6,\"endSection\":7,\"weeks\":[11]}}");
+
+        Map<String, Object> r = service.chatWithLoop(
+            "周三 形势与政策5 陈瀚渝 6-7节 DZ419 10-13周",
+            10, msg("把这周周三的形势与政策5挪到下周周四"));
+
+        assertTrue((Boolean) r.get("changed"));
+        assertEquals(2, ((List<?>) r.get("actions")).size());
+        String newText = (String) r.get("newTimetableText");
+        assertTrue(newText.contains("周四 形势与政策5 陈瀚渝 6-7节 DZ419 11周"));
+        verify(llm, times(2)).chatJson(anyString(), anyString());
+    }
+
+    @Test
     void conflictObservationThenFinish() {
         when(llm.chatJson(anyString(), anyString()))
             .thenReturn("{\"tool\":\"add_course\",\"args\":{\"courseName\":\"形势与政策5\","
